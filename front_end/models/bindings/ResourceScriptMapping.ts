@@ -14,6 +14,20 @@ import {type DebuggerSourceMapping, DebuggerWorkspaceBinding} from './DebuggerWo
 import {NetworkProject} from './NetworkProject.js';
 import {metadataForURL} from './ResourceUtils.js';
 
+/**
+ * The security origin of the URL that `target` (or its closest ancestor that has
+ * one) is inspecting, or `null` if none of them has an inspected URL yet.
+ */
+function inspectedSecurityOrigin(target: SDK.Target.Target): SDK.SecurityOrigin.SecurityOrigin|null {
+  for (let current: SDK.Target.Target|null = target; current; current = current.parentTarget()) {
+    if (current.inspectedURL()) {
+      // M153: Target has no inspectedSecurityOrigin(); build it from the inspected URL.
+      return SDK.SecurityOrigin.SecurityOrigin.create(current.inspectedURL());
+    }
+  }
+  return null;
+}
+
 export class ResourceScriptMapping implements DebuggerSourceMapping {
   readonly debuggerModel: SDK.DebuggerModel.DebuggerModel;
   #workspace: Workspace.Workspace.WorkspaceImpl;
@@ -46,15 +60,23 @@ export class ResourceScriptMapping implements DebuggerSourceMapping {
     ];
   }
 
-  private project(script: SDK.Script.Script): ContentProviderBasedProject {
+  #projectId(script: SDK.Script.Script): string {
     const prefix = script.isContentScript() ? 'js:extensions:' : 'js::';
-    const projectId = prefix + this.debuggerModel.target().id() + ':' + script.frameId;
+    const securityOrigin = script.securityOrigin();
+    // Put opaque scripts from the same frame into one project so each eval()
+    // does not make a new project and re-running a script replaces the old file.
+    const originPart = securityOrigin.isOpaque() ? '' : `:${securityOrigin.siteId()}`;
+    return `${prefix}${this.debuggerModel.target().id()}:${script.frameId}${originPart}`;
+  }
+
+  private project(script: SDK.Script.Script): ContentProviderBasedProject {
+    const projectId = this.#projectId(script);
     let project = this.#projects.get(projectId);
     if (!project) {
       const projectType = script.isContentScript() ? Workspace.Workspace.projectTypes.ContentScripts :
                                                      Workspace.Workspace.projectTypes.Network;
       project = new ContentProviderBasedProject(this.#workspace, projectId, projectType, '' /* displayName */,
-                                                false /* isServiceProject */);
+                                                false /* isServiceProject */, script.securityOrigin());
       NetworkProject.setTargetForProject(project, this.debuggerModel.target());
       this.#projects.set(projectId, project);
     }
@@ -197,6 +219,18 @@ export class ResourceScriptMapping implements DebuggerSourceMapping {
       // Try to resolve `//# sourceURL=` annotations relative to
       // the base URL, according to the sourcemap specification.
       url = SDK.SourceMapManager.SourceMapManager.resolveRelativeSourceURL(script.debuggerModel.target(), url);
+
+      // `//# sourceURL=` annotations are fully controlled by the page, so don't let
+      // them impersonate a resource of a different origin (b/553931271).
+      if (!this.#isTrustworthySourceURL(script, url)) {
+        return;
+      }
+
+      // Don't let a synthetic source evict or shadow the `UISourceCode` of a script
+      // that was actually fetched from the network under the same URL.
+      if (this.#hasNetworkUISourceCode(url, script.isContentScript())) {
+        return;
+      }
     } else {
       // Ignore inline <script>s without `//# sourceURL` annotation here.
       if (script.isInlineScript()) {
@@ -212,19 +246,15 @@ export class ResourceScriptMapping implements DebuggerSourceMapping {
       }
     }
 
-    // Remove previous UISourceCode, if any
-    const project = this.project(script);
-    const oldUISourceCode = project.uiSourceCodeForURL(url);
-    if (oldUISourceCode) {
-      const oldScriptFile = this.#uiSourceCodeToScriptFile.get(oldUISourceCode);
-      if (oldScriptFile?.script) {
-        this.removeScripts([oldScriptFile.script]);
-      }
-    }
+    this.#removePreviousUISourceCodes(script, url);
 
     // Create UISourceCode.
+    const project = this.project(script);
     const originalContentProvider = script.originalContentProvider();
     const uiSourceCode = project.createUISourceCode(url, originalContentProvider.contentType());
+    if (script.hasSourceURL) {
+      NetworkProject.setSourceURLSynthesized(uiSourceCode);
+    }
     NetworkProject.setInitialFrameAttribution(uiSourceCode, script.frameId);
     const metadata = metadataForURL(this.debuggerModel.target(), script.frameId, url);
 
@@ -236,6 +266,89 @@ export class ResourceScriptMapping implements DebuggerSourceMapping {
     const mimeType = script.isWasm() ? 'application/wasm' : 'text/javascript';
     project.addUISourceCodeWithProvider(uiSourceCode, originalContentProvider, metadata, mimeType);
     void this.debuggerWorkspaceBinding.updateLocations(script);
+  }
+
+  #uiSourceCodesForURL(url: Platform.DevToolsPath.UrlString,
+                       isContentScript: boolean): Workspace.UISourceCode.UISourceCode[] {
+    const projectType =
+        isContentScript ? Workspace.Workspace.projectTypes.ContentScripts : Workspace.Workspace.projectTypes.Network;
+    const result: Workspace.UISourceCode.UISourceCode[] = [];
+    for (const project of this.#projects.values()) {
+      if (project.type() === projectType) {
+        const uiSourceCode = project.uiSourceCodeForURL(url);
+        if (uiSourceCode) {
+          result.push(uiSourceCode);
+        }
+      }
+    }
+    return result;
+  }
+
+  #hasNetworkUISourceCode(url: Platform.DevToolsPath.UrlString, isContentScript: boolean): boolean {
+    return this.#uiSourceCodesForURL(url, isContentScript)
+        .some(uiSourceCode => !NetworkProject.isSourceURLSynthesized(uiSourceCode));
+  }
+
+  #removePreviousUISourceCodes(script: SDK.Script.Script, url: Platform.DevToolsPath.UrlString): void {
+    const scriptsToRemove = new Set<SDK.Script.Script>();
+
+    // A genuine network script also evicts any synthetic `//# sourceURL=` entries that
+    // claimed `url` in other origin partitions before the network script arrived.
+    if (!script.hasSourceURL) {
+      for (const existing of this.#uiSourceCodesForURL(url, script.isContentScript())) {
+        if (NetworkProject.isSourceURLSynthesized(existing)) {
+          const oldScript = this.#uiSourceCodeToScriptFile.get(existing)?.script;
+          if (oldScript) {
+            scriptsToRemove.add(oldScript);
+          }
+        }
+      }
+    }
+
+    const oldUISourceCode = this.#projects.get(this.#projectId(script))?.uiSourceCodeForURL(url);
+    const oldScript = oldUISourceCode ? this.#uiSourceCodeToScriptFile.get(oldUISourceCode)?.script : null;
+    if (oldScript) {
+      scriptsToRemove.add(oldScript);
+    }
+
+    if (scriptsToRemove.size > 0) {
+      this.removeScripts([...scriptsToRemove]);
+    }
+  }
+
+  /**
+   * Whether the (already resolved) `//# sourceURL=` annotation `url` of `script` may
+   * be used as-is.
+   *
+   * Only `http(s)` URLs can collide with genuine network resources, so an origin is
+   * only enforced for those. Annotations using other schemes (e.g. `webpack-internal://`,
+   * `snippet://` or `chrome-extension://` for content scripts) cannot impersonate a
+   * network resource and are always accepted.
+   *
+   * The origin of the script's frame is authoritative. For targets that don't have a
+   * frame (e.g. workers) we fall back to the inspected URL of the target (or of its
+   * closest ancestor that has one). If no origin can be established at all, the
+   * annotation is rejected, since we cannot rule out that it spoofs another origin.
+   */
+  #isTrustworthySourceURL(script: SDK.Script.Script, url: Platform.DevToolsPath.UrlString): boolean {
+    if (script.isContentScript()) {
+      return true;
+    }
+    const parsedURL = Common.ParsedURL.ParsedURL.fromString(url);
+    if (!parsedURL || !['http', 'https'].includes(parsedURL.scheme)) {
+      return true;
+    }
+    const target = script.debuggerModel.target();
+    const frame = script.frameId ?
+        target.model(SDK.ResourceTreeModel.ResourceTreeModel)?.frameForId(script.frameId) ?? null :
+        null;
+    // M153: ResourceTreeFrame.securityOrigin is a string getter; a missing origin becomes opaque.
+    const securityOrigin =
+        frame ? SDK.SecurityOrigin.SecurityOrigin.create(frame.securityOrigin ?? '') : inspectedSecurityOrigin(target);
+    if (!securityOrigin) {
+      return false;
+    }
+    return SDK.SecurityOrigin.SecurityOrigin.create(url).isSameOriginWith(securityOrigin);
   }
 
   scriptFile(uiSourceCode: Workspace.UISourceCode.UISourceCode): ResourceScriptFile|null {

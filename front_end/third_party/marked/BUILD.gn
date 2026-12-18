@@ -23,6 +23,7 @@ devtools_entrypoint("bundle") {
   deps = [ ":marked" ]
 
   visibility = [
+    "../../core/text_utils/*",
     "../../models/issues_manager/*",
     "../../panels/ai_assistance/*",
     "../../panels/explain/*",

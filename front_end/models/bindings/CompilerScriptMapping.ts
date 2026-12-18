@@ -458,13 +458,15 @@ export class CompilerScriptMapping implements DebuggerSourceMapping {
     this.removeStubUISourceCode(script);
 
     const target = script.target();
-    const projectId = `jsSourceMaps:${script.isContentScript() ? 'extensions' : ''}:${target.id()}`;
+    const securityOrigin = script.securityOrigin();
+    const originPart = securityOrigin.isOpaque() ? '' : `:${securityOrigin.siteId()}`;
+    const projectId = `jsSourceMaps:${script.isContentScript() ? 'extensions' : ''}:${target.id()}${originPart}`;
     let project = this.#projects.get(projectId);
     if (!project) {
       const projectType = script.isContentScript() ? Workspace.Workspace.projectTypes.ContentScripts :
                                                      Workspace.Workspace.projectTypes.Network;
       project = new ContentProviderBasedProject(this.#stubProject.workspace(), projectId, projectType,
-                                                /* displayName */ '', /* isServiceProject */ false);
+                                                /* displayName */ '', /* isServiceProject */ false, securityOrigin);
       NetworkProject.setTargetForProject(project, target);
       this.#projects.set(projectId, project);
     }

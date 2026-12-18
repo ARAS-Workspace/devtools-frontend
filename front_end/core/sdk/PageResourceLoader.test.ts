@@ -363,7 +363,14 @@ describe('PageResourceLoader', () => {
         };
       });
 
-      const target = createTarget({connection, targetManager});
+      const target = createTarget({connection, targetManager, url: 'https://example.com'});
+      const frame = {
+        id: '123' as Protocol.Page.FrameId,
+        securityOrigin: 'https://example.com',
+      } as unknown as SDK.ResourceTreeModel.ResourceTreeFrame;
+      const resourceTreeModel = target.model(SDK.ResourceTreeModel.ResourceTreeModel)!;
+      sinon.stub(resourceTreeModel, 'mainFrame').get(() => frame);
+      sinon.stub(resourceTreeModel, 'frameForId').withArgs('123' as Protocol.Page.FrameId).returns(frame);
       const initiator = {target, frameId: '123' as Protocol.Page.FrameId, initiatorUrl: urlString`https://example.com`};
       const url = urlString`https://example.com/source.map`;
 
@@ -415,6 +422,195 @@ describe('PageResourceLoader', () => {
       }
 
       // Fallback must not be called, null status keeps the guard armed.
+      sinon.assert.notCalled(loadHostBindingsStub);
+    });
+
+    // Service workers and shared workers are parented by the page target, but are not owned by any
+    // single frame and hence report no parentFrameId. Their loads must not be attributed to the page's
+    // main frame, as the browser would then issue the request with the main frame's origin and
+    // credentials. Instead, the load must go through the worker's own session, where the browser uses
+    // the worker's origin.
+    for (const type of [SDK.Target.Type.ServiceWorker, SDK.Target.Type.SHARED_WORKER]) {
+      it(`loads through the ${type} target itself when it has neither a frameId nor a parentFrameId`, async () => {
+        const {loader, settings, targetManager} = setup();
+        settings.moduleSetting('cache-disabled').set(false);
+        const connection = new MockCDPConnection();
+        const securityRequests: Array<{frameId: Protocol.Page.FrameId | undefined, sessionId: string | undefined}> = [];
+        const networkRequests: Array<{frameId: Protocol.Page.FrameId | undefined, sessionId: string | undefined}> = [];
+
+        connection.setSuccessHandler('Network.getSecurityIsolationStatus', (params, sessionId) => {
+          securityRequests.push({frameId: params?.frameId, sessionId});
+          // Non-frame targets don't report a CSP.
+          return {status: {}};
+        });
+        connection.setSuccessHandler('Network.loadNetworkResource', (params, sessionId) => {
+          networkRequests.push({frameId: params?.frameId, sessionId});
+          return {
+            resource: {success: true, httpStatusCode: 200, stream: 'stream-1' as Protocol.IO.StreamHandle},
+          };
+        });
+        let streamRead = false;
+        connection.setSuccessHandler('IO.read', () => {
+          if (streamRead) {
+            return {data: '', eof: true};
+          }
+          streamRead = true;
+          return {data: 'worker map content', eof: false};
+        });
+        connection.setSuccessHandler('IO.close', () => ({}));
+
+        const pageTarget = createTarget({connection, targetManager, url: 'https://example.com'});
+        const resourceTreeModel = pageTarget.model(SDK.ResourceTreeModel.ResourceTreeModel);
+        sinon.stub(resourceTreeModel!, 'mainFrame')
+            .get(() => ({
+                   id: 'main-frame-123' as Protocol.Page.FrameId,
+                   securityOrigin: 'https://example.com',
+                 }));
+
+        // Simulates a worker registered by a cross-origin iframe. It is auto-attached via the page
+        // session, but its TargetInfo has no parentFrameId.
+        const workerTarget = createTarget({
+          id: type as string as Protocol.Target.TargetID,
+          targetManager,
+          parentTarget: pageTarget,
+          type,
+          url: 'https://cross-origin.com/worker.js',
+        });
+
+        const initiator = {
+          target: workerTarget,
+          frameId: null,
+          initiatorUrl: urlString`https://cross-origin.com/worker.js`,
+        };
+        const url = urlString`https://example.com/worker.js.map`;
+
+        const loadHostBindingsStub =
+            sinon.stub(Host.InspectorFrontendHost.InspectorFrontendHostInstance, 'loadNetworkResource');
+
+        const result = await loader.loadResource(url, initiator);
+        assert.strictEqual(result.content, 'worker map content');
+        assert.deepEqual(securityRequests, [{frameId: undefined, sessionId: type}]);
+        assert.deepEqual(networkRequests, [{frameId: undefined, sessionId: type}]);
+        sinon.assert.notCalled(loadHostBindingsStub);
+      });
+    }
+
+    // Phantom M153 backport: without a parentFrameId the worker load must not be attributed to the
+    // page's main frame, so the host bindings fallback stays closed for it.
+    it('does not fall back to host bindings for a worker target without a parentFrameId', async () => {
+      const {loader, settings, targetManager} = setup();
+      settings.moduleSetting('cache-disabled').set(false);
+      const connection = new MockCDPConnection();
+      connection.setSuccessHandler('Network.getSecurityIsolationStatus', () => ({status: {csp: []}}));
+      connection.setFailureHandler('Network.loadNetworkResource', () => {
+        return {
+          code: -32000 as ProtocolClient.CDPConnection.CDPErrorStatus,
+          message: 'Target not supported',
+        };
+      });
+
+      const pageTarget = createTarget({connection, targetManager, url: 'https://example.com'});
+      const mainFrame = {
+        id: 'main-frame-123' as Protocol.Page.FrameId,
+        securityOrigin: 'https://example.com',
+      } as unknown as SDK.ResourceTreeModel.ResourceTreeFrame;
+      const resourceTreeModel = pageTarget.model(SDK.ResourceTreeModel.ResourceTreeModel)!;
+      sinon.stub(resourceTreeModel, 'mainFrame').get(() => mainFrame);
+      sinon.stub(resourceTreeModel, 'frameForId').withArgs('main-frame-123' as Protocol.Page.FrameId).returns(mainFrame);
+
+      const workerTarget = createTarget({
+        id: 'shared-worker' as Protocol.Target.TargetID,
+        targetManager,
+        parentTarget: pageTarget,
+        type: SDK.Target.Type.SHARED_WORKER,
+        url: 'https://example.com/worker.js',
+      });
+      const initiator = {target: workerTarget, frameId: null, initiatorUrl: urlString`https://example.com/worker.js`};
+
+      const loadHostBindingsStub =
+          sinon.stub(Host.InspectorFrontendHost.InspectorFrontendHostInstance, 'loadNetworkResource');
+
+      try {
+        await loader.loadResource(urlString`https://example.com/worker.js.map`, initiator);
+        assert.fail('Expected loadResource to throw');
+      } catch (e) {
+        assert.strictEqual(e.message, 'Target not supported');
+      }
+      sinon.assert.notCalled(loadHostBindingsStub);
+    });
+
+    it('blocks cross-origin fallback to loadFromHostBindings', async () => {
+      const {loader, settings, targetManager} = setup();
+      settings.moduleSetting('cache-disabled').set(false);
+      const frameConnection = new MockCDPConnection();
+
+      frameConnection.setHandler('Network.getSecurityIsolationStatus', () => {
+        return {
+          result: {
+            status: {
+              csp: [],
+            },
+          },
+        };
+      });
+
+      frameConnection.setFailureHandler('Network.loadNetworkResource', () => {
+        return {
+          code: -32000 as ProtocolClient.CDPConnection.CDPErrorStatus,
+          message: 'Target not supported',
+        };
+      });
+
+      const mainFrameTarget = createTarget({
+        id: 'main' as Protocol.Target.TargetID,
+        connection: frameConnection,
+        targetManager,
+        url: 'https://example.com',
+      });
+      const resourceTreeModel = mainFrameTarget.model(SDK.ResourceTreeModel.ResourceTreeModel);
+      sinon.stub(resourceTreeModel!, 'mainFrame').get(() => ({
+                                                        id: 'main-frame-123' as Protocol.Page.FrameId,
+                                                        securityOrigin: 'https://example.com',
+                                                      }));
+
+      const subframeTarget = createTarget({
+        id: 'subframe' as Protocol.Target.TargetID,
+        parentTarget: mainFrameTarget,
+        targetManager,
+        url: 'https://cross-origin.com',
+      });
+      const subframeModel = subframeTarget.model(SDK.ResourceTreeModel.ResourceTreeModel);
+      sinon.stub(subframeModel!, 'mainFrame').get(() => ({
+                                                    id: 'subframe-123' as Protocol.Page.FrameId,
+                                                    securityOrigin: 'https://cross-origin.com',
+                                                  }));
+
+      const initiator = {
+        target: subframeTarget,
+        frameId: 'subframe-123' as Protocol.Page.FrameId,
+        initiatorUrl: urlString`https://cross-origin.com/script.js`,
+      };
+
+      sinon.stub(subframeModel!, 'frameForId').callsFake((id: Protocol.Page.FrameId) => {
+        if (id === 'subframe-123') {
+          return {securityOrigin: 'https://cross-origin.com'} as
+              unknown as SDK.ResourceTreeModel.ResourceTreeFrame;
+        }
+        return null;
+      });
+
+      const url = urlString`https://cross-origin.com/script.js.map`;
+
+      const loadHostBindingsStub =
+          sinon.stub(Host.InspectorFrontendHost.InspectorFrontendHostInstance, 'loadNetworkResource');
+
+      try {
+        await loader.loadResource(url, initiator);
+        assert.fail('Expected loadResource to throw');
+      } catch (e) {
+        assert.strictEqual(e.message, 'Target not supported');
+      }
+
       sinon.assert.notCalled(loadHostBindingsStub);
     });
   });

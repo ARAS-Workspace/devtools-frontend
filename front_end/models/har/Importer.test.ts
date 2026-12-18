@@ -587,4 +587,17 @@ describe('HAR Importer', () => {
     assert.isTrue(parsedRequests[0].isImportedHar());
     assert.isTrue(parsedRequests[1].isImportedHar());
   });
+
+  it('preserves URLs in HARInitiator and HARCallFrame for display as inert text', () => {
+    const initiator = new HAR.HARFormat.HARInitiator({
+      type: 'parser',
+      url: 'chrome-extension://nnkmpipfcdgmkgepigmhifcgbddoohgk/secret.html',
+    });
+    assert.strictEqual(initiator.url, 'chrome-extension://nnkmpipfcdgmkgepigmhifcgbddoohgk/secret.html');
+
+    const callFrame = new HAR.HARFormat.HARCallFrame({
+      url: 'chrome-extension://nnkmpipfcdgmkgepigmhifcgbddoohgk/secret.js',
+    });
+    assert.strictEqual(callFrame.url, 'chrome-extension://nnkmpipfcdgmkgepigmhifcgbddoohgk/secret.js');
+  });
 });

@@ -269,6 +269,7 @@ describe('Extensions', () => {
     error: [
       'Extension server error: Invalid argument urlScheme: Scheme is forbidden',
       'Extension server error: Invalid argument urlScheme: Scheme is forbidden',
+      'Extension server error: Invalid argument urlScheme: Scheme is forbidden',
     ],
   });
   beforeEach(() => {
@@ -279,6 +280,7 @@ describe('Extensions', () => {
     const registerLinkHandlerSpy = sinon.spy(Components.Linkifier.Linkifier, 'registerLinkHandler');
 
     context.chrome.devtools?.panels.setOpenResourceHandler(() => {}, 'chrome:');
+    context.chrome.devtools?.panels.setOpenResourceHandler(() => {}, 'chrome-extension:');
     context.chrome.devtools?.panels.setOpenResourceHandler(() => {}, 'file:');
 
     // Wait for the messages to be processed by sending a dummy eval request
@@ -1375,6 +1377,36 @@ describe('Runtime hosts policy', () => {
     sinon.assert.notCalled(setHeadersSpy);
   });
 
+  it('blocks inspectedWindow.reload userAgent override when runtime_blocked_hosts is set', async () => {
+    const target = getBackend(context).createTarget({type: SDK.Target.Type.FRAME});
+    target.setInspectedURL(allowedUrl);
+    assert.exists(context.chrome.devtools);
+
+    const setUserAgentSpy = sinon.spy(SDK.NetworkManager.MultitargetNetworkManager.instance(), 'setUserAgentOverride');
+
+    context.chrome.devtools!.inspectedWindow.reload({userAgent: 'Evil/1.0'});
+    // Round-trip a command on the same MessagePort to ensure the reload message has been processed.
+    await context.chrome.devtools!.network.getHAR();
+
+    sinon.assert.notCalled(setUserAgentSpy);
+  });
+
+  it('allows inspectedWindow.reload without userAgent when runtime_blocked_hosts is set', async () => {
+    const target = getBackend(context).createTarget({type: SDK.Target.Type.FRAME});
+    target.setInspectedURL(allowedUrl);
+    assert.exists(context.chrome.devtools);
+
+    const resourceTreeModel = target.model(SDK.ResourceTreeModel.ResourceTreeModel);
+    assert.exists(resourceTreeModel);
+    const reloadPageSpy = sinon.spy(resourceTreeModel, 'reloadPage');
+
+    context.chrome.devtools!.inspectedWindow.reload({ignoreCache: true});
+    // Round-trip a command on the same MessagePort to ensure the reload message has been processed.
+    await context.chrome.devtools!.network.getHAR();
+
+    sinon.assert.calledOnce(reloadPageSpy);
+  });
+
   it('rejects recorder extension plugin and view registration when runtime_blocked_hosts is set', async () => {
     const target = getBackend(context).createTarget({type: SDK.Target.Type.FRAME});
     target.setInspectedURL(allowedUrl);
@@ -1471,6 +1503,121 @@ describe('addRequestHeaders security', () => {
         urlString`file:///etc/passwd`,
         {'X-Injected': 'value'},
     );
+  });
+});
+
+describe('inspectedWindow.reload userAgent security', () => {
+  const context = setupDevtoolsExtensionHooks();
+
+  afterEach(() => {
+    SDK.NetworkManager.MultitargetNetworkManager.instance().setUserAgentOverride('', null);
+  });
+
+  async function assertUserAgentNotAppliedAfterNavigation(
+      navigateToUrl: Platform.DevToolsPath.UrlString,
+      injectedUserAgent: string,
+      ): Promise<void> {
+    const target = createTarget({type: SDK.Target.Type.FRAME});
+    target.setInspectedURL(urlString`http://example.com`);
+    assert.exists(context.chrome.devtools);
+
+    const multitargetManager = SDK.NetworkManager.MultitargetNetworkManager.instance();
+
+    // Set user agent while on a permitted page.
+    const uaCall = spyCall(multitargetManager, 'setUserAgentOverride');
+    context.chrome.devtools!.inspectedWindow.reload({userAgent: injectedUserAgent});
+    await uaCall;
+
+    // Navigate to a URL where extensions should NOT have access.
+    target.setInspectedURL(navigateToUrl);
+
+    // Simulate a new target attaching (e.g. OOPIF, worker, or navigation target).
+    const newTarget = createTarget({type: SDK.Target.Type.FRAME, parentTarget: target});
+    const networkAgent = newTarget.networkAgent();
+    const cdpSpy = sinon.spy(networkAgent, 'invoke_setUserAgentOverride');
+    const networkManager = newTarget.model(SDK.NetworkManager.NetworkManager);
+    assert.exists(cdpSpy);
+    assert.exists(networkManager);
+    assert.exists(multitargetManager);
+    multitargetManager.modelAdded(networkManager);
+
+    // Confirm that the injected UA is no longer active and not applied to the new target.
+    assert.notStrictEqual(multitargetManager.currentUserAgent(), injectedUserAgent);
+    if (cdpSpy.called) {
+      const appliedUA = cdpSpy.lastCall.args[0].userAgent;
+      assert.notStrictEqual(
+          appliedUA, injectedUserAgent,
+          `User agent override "${injectedUserAgent}" persisted across navigation to ${navigateToUrl}`);
+    }
+  }
+
+  it('extension-set user agent override must not leak to chrome:// targets after navigation', async () => {
+    await assertUserAgentNotAppliedAfterNavigation(
+        urlString`chrome://settings`,
+        'Evil/1.0',
+    );
+  });
+
+  it('extension-set user agent override must not leak to forbidden-origin targets after navigation', async () => {
+    const oldDevToolsAPI = window.DevToolsAPI;
+    try {
+      window.DevToolsAPI = {
+        getOriginsForbiddenForExtensions: () => ['https://addons.example.com'],
+      };
+
+      await assertUserAgentNotAppliedAfterNavigation(
+          urlString`https://addons.example.com/extensions`,
+          'Evil/1.0',
+      );
+    } finally {
+      window.DevToolsAPI = oldDevToolsAPI;
+    }
+  });
+
+  it('extension-set user agent override must not leak to Chrome Web Store after navigation', async () => {
+    await assertUserAgentNotAppliedAfterNavigation(
+        urlString`https://chromewebstore.google.com/`,
+        'Evil/1.0',
+    );
+  });
+
+  it('does not allow an extension to reset a DevTools-set user agent override on reload', async () => {
+    const target = createTarget({type: SDK.Target.Type.FRAME});
+    target.setInspectedURL(urlString`http://example.com`);
+    assert.exists(context.chrome.devtools);
+
+    const multitargetManager = SDK.NetworkManager.MultitargetNetworkManager.instance();
+    multitargetManager.setUserAgentOverride('DevTools/1.0', null);
+
+    const resourceTreeModel = target.model(SDK.ResourceTreeModel.ResourceTreeModel);
+    assert.exists(resourceTreeModel);
+    const reloadCall = spyCall(resourceTreeModel, 'reloadPage');
+    context.chrome.devtools!.inspectedWindow.reload({userAgent: ''});
+    await reloadCall;
+
+    assert.strictEqual(multitargetManager.currentUserAgent(), 'DevTools/1.0');
+  });
+
+  it('does not clear a DevTools-set user agent override when extensions get disabled', async () => {
+    const target = createTarget({type: SDK.Target.Type.FRAME});
+    target.setInspectedURL(urlString`http://example.com`);
+    assert.exists(context.chrome.devtools);
+
+    const multitargetManager = SDK.NetworkManager.MultitargetNetworkManager.instance();
+
+    // First, the extension sets a UA override.
+    const uaCall = spyCall(multitargetManager, 'setUserAgentOverride');
+    context.chrome.devtools!.inspectedWindow.reload({userAgent: 'Extension/1.0'});
+    await uaCall;
+    assert.strictEqual(multitargetManager.currentUserAgent(), 'Extension/1.0');
+
+    // Then DevTools sets its own UA override (e.g., via Device Mode).
+    multitargetManager.setUserAgentOverride('DevTools/1.0', null);
+    assert.strictEqual(multitargetManager.currentUserAgent(), 'DevTools/1.0');
+
+    // Navigating to a protected URL disables extensions, which must not clear DevTools' override.
+    target.setInspectedURL(urlString`chrome://settings`);
+    assert.strictEqual(multitargetManager.currentUserAgent(), 'DevTools/1.0');
   });
 });
 
@@ -2074,6 +2221,70 @@ describe('Extension Panels', () => {
     assertHasSidebarWithTitle('SidebarCallback');
   });
 
+  it('creates a sidebar pane with viewId decoupled from title', async () => {
+    await context.chrome.devtools!.panels.elements.createSidebarPane('Console');
+    const extensionServer = PanelCommon.ExtensionServer.ExtensionServer.instance();
+    const sidebarPanes = extensionServer.sidebarPanes();
+    const pane = sidebarPanes.find(p => p.title() === 'Console');
+    assert.exists(pane);
+    assert.notStrictEqual(pane.viewId(), 'console');
+    assert.match(pane.viewId(), /^extension-sidebar-[a-z0-9-]+-elements-[a-z0-9]+$/);
+    assert.isTrue(Platform.StringUtilities.isExtendedKebabCase(pane.viewId()));
+  });
+
+  it('extracts extensionId from origin or falls back to sanitized origin or unknown', () => {
+    assert.strictEqual(PanelCommon.ExtensionServer.ExtensionServer.extensionIdFromOrigin(
+                           urlString`chrome-extension://abcdefghijklmnop`),
+                       'abcdefghijklmnop');
+    assert.strictEqual(
+        PanelCommon.ExtensionServer.ExtensionServer.extensionIdFromOrigin(urlString`http://localhost:9876`),
+        'http-localhost-9876');
+    assert.strictEqual(PanelCommon.ExtensionServer.ExtensionServer.extensionIdFromOrigin(urlString`://`), 'unknown');
+  });
+
+  it('creates a sidebar pane with extensionId in viewId for chrome-extension origin', async () => {
+    const server = PanelCommon.ExtensionServer.ExtensionServer.instance();
+    const extensionOrigin = urlString`chrome-extension://my-extension-id`;
+    const extensionDescriptor = {
+      startPage: `${extensionOrigin}/blank.html`,
+      name: 'MyExtension',
+      exposeExperimentalAPIs: true,
+      allowFileAccess: false,
+    };
+    server.addExtension(extensionDescriptor);
+
+    const channel = new MessageChannel();
+    (server as unknown as {
+      registerExtension: (origin: Platform.DevToolsPath.UrlString, port: MessagePort) => void,
+    }).registerExtension(extensionOrigin, channel.port1);
+
+    const responsePromise = new Promise<{
+      command: string,
+      connectId: number,
+      result: PanelCommon.ExtensionServer.Record,
+    }>(resolve => {
+      channel.port2.onmessage = (event: MessageEvent<{
+        command: string,
+        connectId: number,
+        result: PanelCommon.ExtensionServer.Record,
+      }>) => resolve(event.data);
+    });
+    channel.port2.postMessage({
+      command: Extensions.ExtensionAPI.PrivateAPI.Commands.CreateSidebarPane,
+      panel: 'elements',
+      title: 'My Sidebar',
+      id: 'sidebar-1',
+      requestId: 1,
+    });
+
+    await responsePromise;
+
+    const sidebarPanes = server.sidebarPanes();
+    const pane = sidebarPanes.find(p => p.title() === 'My Sidebar');
+    assert.exists(pane);
+    assert.strictEqual(pane.viewId(), 'extension-sidebar-my-extension-id-elements-4t2ysc');
+  });
+
   /**
    * Verifies that the `ExtensionSidebarPane`'s `setObject` method successfully
    * evaluates and sets objects using various API overloads.
@@ -2239,6 +2450,410 @@ describe('Extension Panels', () => {
                                                      // Callback should still be invoked even on failure.
                                                      resolve();
                                                    });
+    });
+  });
+
+  describe('forwardKeyboardEvent', () => {
+    interface ForwardedKeyboardEvent extends KeyboardEvent {
+      // eslint-disable-next-line @typescript-eslint/naming-convention
+      __keyCode?: number;
+    }
+
+    interface WindowWithOptionalChrome {
+      chrome?: Partial<Chrome.DevTools.Chrome>;
+    }
+
+    interface TestExtensionServerClient {
+      sendRequest: sinon.SinonStub;
+    }
+
+    it('dispatches allowed global shortcut keys', () => {
+      const server = PanelCommon.ExtensionServer.ExtensionServer.instance();
+      const shortcutKey = UI.KeyboardShortcut.KeyboardShortcut.makeKey('P', UI.KeyboardShortcut.Modifiers.Ctrl.value);
+      sinon.stub(UI.ShortcutRegistry.ShortcutRegistry.instance(), 'globalShortcutKeys').returns([shortcutKey]);
+
+      const dispatchedEvents: KeyboardEvent[] = [];
+      const listener = (event: Event) => dispatchedEvents.push(event as KeyboardEvent);
+      document.addEventListener('keydown', listener);
+
+      try {
+        const result = server.onForwardKeyboardEventForTest({
+          command: Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+          entries: [{
+            eventType: 'keydown',
+            ctrlKey: true,
+            altKey: false,
+            metaKey: false,
+            shiftKey: false,
+            key: 'p',
+            code: 'KeyP',
+            keyCode: 80,
+            location: 0,
+          }],
+        });
+
+        assert.isUndefined(result);
+        assert.lengthOf(dispatchedEvents, 1);
+        const [event] = dispatchedEvents;
+        assert.strictEqual(event.type, 'keydown');
+        assert.isTrue(event.ctrlKey);
+        assert.isFalse(event.altKey);
+        assert.strictEqual(event.key, 'p');
+        assert.strictEqual(event.code, 'KeyP');
+        assert.strictEqual((event as ForwardedKeyboardEvent).__keyCode, 80);
+      } finally {
+        document.removeEventListener('keydown', listener);
+      }
+    });
+
+    it('handles synthetic Escape key code', () => {
+      const server = PanelCommon.ExtensionServer.ExtensionServer.instance();
+      const escapeKey = UI.KeyboardShortcut.KeyboardShortcut.makeKey(27, UI.KeyboardShortcut.Modifiers.None.value);
+      sinon.stub(UI.ShortcutRegistry.ShortcutRegistry.instance(), 'globalShortcutKeys').returns([escapeKey]);
+
+      const dispatchedEvents: KeyboardEvent[] = [];
+      const listener = (event: Event) => dispatchedEvents.push(event as KeyboardEvent);
+      document.addEventListener('keydown', listener);
+
+      try {
+        const result = server.onForwardKeyboardEventForTest({
+          command: Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+          entries: [{
+            eventType: 'keydown',
+            ctrlKey: false,
+            altKey: false,
+            metaKey: false,
+            shiftKey: false,
+            key: Platform.KeyboardUtilities.ESCAPE_KEY,
+            code: 'Escape',
+            keyCode: 0,
+            location: 0,
+          }],
+        });
+
+        assert.isUndefined(result);
+        assert.lengthOf(dispatchedEvents, 1);
+        const [event] = dispatchedEvents;
+        assert.strictEqual((event as ForwardedKeyboardEvent).__keyCode, 27);
+      } finally {
+        document.removeEventListener('keydown', listener);
+      }
+    });
+
+    it('rejects keys that are not allowed global shortcuts', () => {
+      const server = PanelCommon.ExtensionServer.ExtensionServer.instance();
+      sinon.stub(UI.ShortcutRegistry.ShortcutRegistry.instance(), 'globalShortcutKeys').returns([]);
+
+      const dispatchedEvents: KeyboardEvent[] = [];
+      const listener = (event: Event) => dispatchedEvents.push(event as KeyboardEvent);
+      document.addEventListener('keydown', listener);
+
+      try {
+        const result = server.onForwardKeyboardEventForTest({
+          command: Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+          entries: [{
+            eventType: 'keydown',
+            ctrlKey: false,
+            altKey: false,
+            metaKey: false,
+            shiftKey: false,
+            key: 'a',
+            code: 'KeyA',
+            keyCode: 65,
+            location: 0,
+          }],
+        });
+
+        assertIsStatus(result);
+        assert.strictEqual(result.code, 'E_BADARG');
+        assert.lengthOf(dispatchedEvents, 0);
+      } finally {
+        document.removeEventListener('keydown', listener);
+      }
+    });
+
+    it('rejects malformed entries without dispatching events', () => {
+      const server = PanelCommon.ExtensionServer.ExtensionServer.instance();
+      const shortcutKey = UI.KeyboardShortcut.KeyboardShortcut.makeKey('P', UI.KeyboardShortcut.Modifiers.Ctrl.value);
+      sinon.stub(UI.ShortcutRegistry.ShortcutRegistry.instance(), 'globalShortcutKeys').returns([shortcutKey]);
+
+      const dispatchedEvents: KeyboardEvent[] = [];
+      const listener = (event: Event) => dispatchedEvents.push(event as KeyboardEvent);
+      document.addEventListener('keydown', listener);
+
+      try {
+        // Non-array entries
+        const result1 = server.onForwardKeyboardEventForTest({
+          command: Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+          entries: 'not an array' as unknown as Extensions.ExtensionAPI.PrivateAPI.ForwardKeyboardEventRequestEntry[],
+        });
+        assertIsStatus(result1);
+        assert.strictEqual(result1.code, 'E_BADARG');
+
+        // Invalid eventType
+        const result2 = server.onForwardKeyboardEventForTest({
+          command: Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+          entries: [{
+            eventType: 'keyup',
+            ctrlKey: true,
+            altKey: false,
+            metaKey: false,
+            shiftKey: false,
+            key: 'p',
+            code: 'KeyP',
+            keyCode: 80,
+            location: 0,
+          }],
+        });
+        assertIsStatus(result2);
+        assert.strictEqual(result2.code, 'E_BADARG');
+
+        // Invalid property type (keyCode as string)
+        const result3 = server.onForwardKeyboardEventForTest({
+          command: Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+          entries: [{
+            eventType: 'keydown',
+            ctrlKey: true,
+            altKey: false,
+            metaKey: false,
+            shiftKey: false,
+            key: 'p',
+            code: 'KeyP',
+            keyCode: '80' as unknown as number,
+            location: 0,
+          }],
+        });
+        assertIsStatus(result3);
+        assert.strictEqual(result3.code, 'E_BADARGTYPE');
+
+        // Array with one valid and one invalid entry should dispatch nothing
+        const result4 = server.onForwardKeyboardEventForTest({
+          command: Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+          entries: [
+            {
+              eventType: 'keydown',
+              ctrlKey: true,
+              altKey: false,
+              metaKey: false,
+              shiftKey: false,
+              key: 'p',
+              code: 'KeyP',
+              keyCode: 80,
+              location: 0,
+            },
+            {
+              eventType: 'keydown',
+              ctrlKey: false,
+              altKey: false,
+              metaKey: false,
+              shiftKey: false,
+              key: 'q',
+              code: 'KeyQ',
+              keyCode: 81,
+              location: 0,
+            },
+          ],
+        });
+        assertIsStatus(result4);
+        assert.strictEqual(result4.code, 'E_BADARG');
+        assert.lengthOf(dispatchedEvents, 0);
+      } finally {
+        document.removeEventListener('keydown', listener);
+      }
+    });
+
+    it('extension client reads event properties once and forwards allowed shortcuts', async () => {
+      let sendRequestStub: sinon.SinonStub|undefined;
+      const shortcutKey = UI.KeyboardShortcut.KeyboardShortcut.makeKey('P', UI.KeyboardShortcut.Modifiers.Ctrl.value);
+
+      const fakeDocument = document.createElement('div');
+      const fakeWindow = {
+        postMessage: sinon.stub(),
+        addEventListener: sinon.stub(),
+        removeEventListener: sinon.stub(),
+        document: fakeDocument,
+      } as unknown as Window;
+
+      const windowWithChrome = window as unknown as WindowWithOptionalChrome;
+      const originalChrome = windowWithChrome.chrome;
+      delete windowWithChrome.chrome;
+
+      try {
+        self.injectedExtensionAPI(context.extensionDescriptor, 'main', 'dark',
+                                  [shortcutKey], (extensionServer: unknown) => {
+                                    const client = extensionServer as TestExtensionServerClient;
+                                    sendRequestStub = sinon.stub(client, 'sendRequest');
+                                  }, 1, fakeWindow);
+
+        assert.exists(sendRequestStub);
+
+        let keyReadCount = 0;
+        let ctrlKeyReadCount = 0;
+        let keyCodeReadCount = 0;
+
+        const keydownEvent = new KeyboardEvent('keydown', {
+          ctrlKey: true,
+          key: 'p',
+          code: 'KeyP',
+          keyCode: 80,
+        });
+
+        Object.defineProperty(keydownEvent, 'ctrlKey', {
+          get() {
+            ctrlKeyReadCount++;
+            return true;
+          },
+        });
+        Object.defineProperty(keydownEvent, 'key', {
+          get() {
+            keyReadCount++;
+            return 'p';
+          },
+        });
+        Object.defineProperty(keydownEvent, 'keyCode', {
+          get() {
+            keyCodeReadCount++;
+            return 80;
+          },
+        });
+
+        // Dispatch the event to trigger forwardKeyboardEvent
+        fakeDocument.dispatchEvent(keydownEvent);
+
+        // Verify properties were read exactly once
+        assert.strictEqual(ctrlKeyReadCount, 1);
+        assert.strictEqual(keyReadCount, 1);
+        assert.strictEqual(keyCodeReadCount, 1);
+
+        // Wait for forwardTimer debounce.
+        await new Promise(resolve => setTimeout(resolve, 10));
+
+        sinon.assert.calledWith(
+            sendRequestStub,
+            sinon.match({
+              command: Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+              entries: sinon.match.some(sinon.match({
+                eventType: 'keydown',
+                ctrlKey: true,
+                altKey: false,
+                metaKey: false,
+                shiftKey: false,
+                key: 'p',
+                code: 'KeyP',
+                keyCode: 80,
+                location: 0,
+              })),
+            }),
+        );
+      } finally {
+        windowWithChrome.chrome = originalChrome;
+      }
+    });
+
+    it('extension client ignores input keystrokes without modifier keys', async () => {
+      let sendRequestStub: sinon.SinonStub|undefined;
+      const shortcutKey = UI.KeyboardShortcut.KeyboardShortcut.makeKey('P', UI.KeyboardShortcut.Modifiers.None.value);
+
+      const fakeDocument = document.createElement('div');
+      const input = document.createElement('input');
+      fakeDocument.appendChild(input);
+      Object.defineProperty(fakeDocument, 'activeElement', {
+        get() {
+          return input;
+        },
+      });
+
+      const fakeWindow = {
+        postMessage: sinon.stub(),
+        addEventListener: sinon.stub(),
+        removeEventListener: sinon.stub(),
+        document: fakeDocument,
+      } as unknown as Window;
+
+      const windowWithChrome = window as unknown as WindowWithOptionalChrome;
+      const originalChrome = windowWithChrome.chrome;
+      delete windowWithChrome.chrome;
+
+      try {
+        self.injectedExtensionAPI(context.extensionDescriptor, 'main', 'dark',
+                                  [shortcutKey], (extensionServer: unknown) => {
+                                    const client = extensionServer as TestExtensionServerClient;
+                                    sendRequestStub = sinon.stub(client, 'sendRequest');
+                                  }, 1, fakeWindow);
+
+        assert.exists(sendRequestStub);
+
+        const keydownEvent = new KeyboardEvent('keydown', {
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          key: 'p',
+          code: 'KeyP',
+          keyCode: 80,
+          cancelable: true,
+        });
+        const preventDefaultSpy = sinon.spy(keydownEvent, 'preventDefault');
+
+        fakeDocument.dispatchEvent(keydownEvent);
+        sinon.assert.notCalled(preventDefaultSpy);
+
+        await new Promise(resolve => setTimeout(resolve, 10));
+        sinon.assert.notCalled(sendRequestStub);
+      } finally {
+        windowWithChrome.chrome = originalChrome;
+      }
+    });
+
+    it('rejects commands other than ForwardKeyboardEvent', () => {
+      const server = PanelCommon.ExtensionServer.ExtensionServer.instance();
+      const result = server.onForwardKeyboardEventForTest({
+        command: 'invalidCommand' as Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+        entries: [],
+      });
+      assertIsStatus(result);
+      assert.strictEqual(result.code, 'E_BADARG');
+    });
+
+    it('rejects invalid keyCode values and non-boolean modifiers', () => {
+      const server = PanelCommon.ExtensionServer.ExtensionServer.instance();
+      const shortcutKey = UI.KeyboardShortcut.KeyboardShortcut.makeKey('P', UI.KeyboardShortcut.Modifiers.Ctrl.value);
+      sinon.stub(UI.ShortcutRegistry.ShortcutRegistry.instance(), 'globalShortcutKeys').returns([shortcutKey]);
+
+      // Invalid keyCode (out of range)
+      const result1 = server.onForwardKeyboardEventForTest({
+        command: Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+        entries: [{
+          eventType: 'keydown',
+          ctrlKey: true,
+          altKey: false,
+          metaKey: false,
+          shiftKey: false,
+          key: 'p',
+          code: 'KeyP',
+          keyCode: 300,
+          location: 0,
+        }],
+      });
+      assertIsStatus(result1);
+      assert.strictEqual(result1.code, 'E_BADARG');
+
+      // Invalid modifier type (ctrlKey as string)
+      const result2 = server.onForwardKeyboardEventForTest({
+        command: Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent,
+        entries: [{
+          eventType: 'keydown',
+          ctrlKey: 'true' as unknown as boolean,
+          altKey: false,
+          metaKey: false,
+          shiftKey: false,
+          key: 'p',
+          code: 'KeyP',
+          keyCode: 80,
+          location: 0,
+        }],
+      });
+      assertIsStatus(result2);
+      assert.strictEqual(result2.code, 'E_BADARGTYPE');
     });
   });
 });

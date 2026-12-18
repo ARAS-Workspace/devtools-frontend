@@ -266,6 +266,7 @@ export class Linkifier extends Common.ObjectWrapper.ObjectWrapper<EventTypes> im
     const createLinkOptions: CreateLinkOptions = {
       tabStop: options?.tabStop,
       jslogContext: 'script-location',
+      allowPrivileged: options?.allowPrivileged,
     };
     const {link, linkInfo} = Linkifier.createLink(
         fallbackAnchor?.textContent ? fallbackAnchor.textContent : '', className, createLinkOptions);
@@ -364,9 +365,10 @@ export class Linkifier extends Common.ObjectWrapper.ObjectWrapper<EventTypes> im
     const createLinkOptions: CreateLinkOptions = {
       tabStop: options?.tabStop,
       jslogContext: 'script-location',
+      allowPrivileged: options?.allowPrivileged,
     };
-    const {link, linkInfo} = Linkifier.createLink(
-        fallbackAnchor?.textContent ? fallbackAnchor.textContent : '', className, createLinkOptions);
+    const {link, linkInfo} = Linkifier.createLink(fallbackAnchor?.textContent ? fallbackAnchor.textContent : '',
+                                                  className, createLinkOptions);
     linkInfo.fallback = fallbackAnchor;
     linkInfo.userMetric = options?.userMetric;
 
@@ -595,8 +597,7 @@ export class Linkifier extends Common.ObjectWrapper.ObjectWrapper<EventTypes> im
     const lineNumber = options.lineNumber;
     const columnNumber = options.columnNumber;
     const showColumnNumber = options.showColumnNumber;
-    const isPrivileged = Common.ParsedURL.schemeIs(url, 'chrome:') || Common.ParsedURL.schemeIs(url, 'file:') ||
-        Common.ParsedURL.schemeIs(url, 'devtools:');
+    const isPrivileged = Common.ParsedURL.isPrivilegedScheme(url);
     const preventClick = options.preventClick;
     const maxLength = options.maxLength || UI.UIUtils.MaxLengthForDisplayedURLs;
     const bypassURLTrimming = options.bypassURLTrimming;
@@ -650,6 +651,7 @@ export class Linkifier extends Common.ObjectWrapper.ObjectWrapper<EventTypes> im
       columnNumber,
       userMetric: options?.userMetric,
       onRef: options.onRef,
+      allowPrivileged: options?.allowPrivileged,
     };
     return Linkifier.renderLink(linkText, className, linkOptions);
   }
@@ -726,6 +728,7 @@ export class Linkifier extends Common.ObjectWrapper.ObjectWrapper<EventTypes> im
           revealable: null,
           fallback: null,
           userMetric: options.userMetric,
+          allowPrivileged: options.allowPrivileged,
         };
         infoByAnchor.set(link, linkInfo);
       });
@@ -836,8 +839,11 @@ export class Linkifier extends Common.ObjectWrapper.ObjectWrapper<EventTypes> im
 
   static invokeFirstAction(linkInfo: LinkInfo): boolean {
     const actions = Linkifier.linkActions(linkInfo);
-    if (actions.length) {
-      void actions[0].handler.call(null);
+    // Only invoke a 'reveal' action on click so links without a reveal handler
+    // do not fall back to 'clipboard' actions (such as copying the URL).
+    const action = actions.find(a => a.section === 'reveal');
+    if (action) {
+      void action.handler.call(null);
       if (linkInfo.userMetric) {
         Host.userMetrics.actionTaken(linkInfo.userMetric);
       }
@@ -980,12 +986,15 @@ export class Linkifier extends Common.ObjectWrapper.ObjectWrapper<EventTypes> im
       }
     }
     if (resource || info.url) {
-      result.push({
-        section: 'reveal',
-        title: UI.UIUtils.openLinkExternallyLabel(),
-        jslogContext: 'open-in-new-tab',
-        handler: () => UIHelpers.openInNewTab(url),
-      });
+      // Only allow opening privileged URLs in a new tab when explicitly permitted via `allowPrivileged`.
+      if (!Common.ParsedURL.isPrivilegedScheme(url) || info.allowPrivileged) {
+        result.push({
+          section: 'reveal',
+          title: UI.UIUtils.openLinkExternallyLabel(),
+          jslogContext: 'open-in-new-tab',
+          handler: () => UIHelpers.openInNewTab(url, info.allowPrivileged),
+        });
+      }
       result.push({
         section: 'clipboard',
         title: UI.UIUtils.copyLinkAddressLabel(),
@@ -1131,13 +1140,13 @@ export class ContentProviderContextMenuProvider implements
       return;
     }
 
-    if (!Common.ParsedURL.schemeIs(contentUrl, 'file:')) {
+    if (!Common.ParsedURL.isPrivilegedScheme(contentUrl)) {
       contextMenu.revealSection().appendItem(
           UI.UIUtils.openLinkExternallyLabel(),
-          () => UIHelpers.openInNewTab(
-              contentUrl.endsWith(':formatted') ?
-                  Common.ParsedURL.ParsedURL.slice(contentUrl, 0, contentUrl.lastIndexOf(':')) :
-                  contentUrl),
+          () =>
+              UIHelpers.openInNewTab(contentUrl.endsWith(':formatted') ?
+                                         Common.ParsedURL.ParsedURL.slice(contentUrl, 0, contentUrl.lastIndexOf(':')) :
+                                         contentUrl),
           {jslogContext: 'open-in-new-tab'});
     }
     for (const origin of linkHandlers.keys()) {
@@ -1185,6 +1194,7 @@ interface LinkInfo {
   revealable: Object|null;
   fallback: Element|null;
   userMetric?: Host.UserMetrics.Action;
+  allowPrivileged?: boolean;
   jslogContext?: string;
 }
 
@@ -1236,6 +1246,7 @@ interface CreateLinkOptions {
   columnNumber?: number;
   userMetric?: Host.UserMetrics.Action;
   onRef?: (el: HTMLElement) => void;
+  allowPrivileged?: boolean;
 }
 
 interface LinkDisplayOptions {

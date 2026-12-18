@@ -28,14 +28,6 @@ import * as ThemeSupport from '../../ui/legacy/theme_support/theme_support.js';
 import {ExtensionButton, ExtensionPanel, ExtensionSidebarPane} from './ExtensionPanel.js';
 
 const extensionOrigins = new WeakMap<MessagePort, Platform.DevToolsPath.UrlString>();
-const kForbiddenSchemes = [
-  'chrome:',
-  'chrome-untrusted:',
-  'chrome-error:',
-  'chrome-search:',
-  'devtools:',
-];
-
 declare global {
   interface Window {
     DevToolsAPI?: {getInspectedTabId?(): string|undefined, getOriginsForbiddenForExtensions?(): string[]};
@@ -155,6 +147,9 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
   private themeChangeHandlers = new Map<string, MessagePort>();
   private readonly recorderViewPortMap: Map<string, MessagePort>;
   readonly #pendingExtensions: Host.InspectorFrontendHostAPI.ExtensionDescriptor[] = [];
+  // Origin of the extension that currently owns the extension-set user agent
+  // override in MultitargetNetworkManager, if any.
+  private userAgentOverrideOwner: Platform.DevToolsPath.UrlString|null = null;
 
   private constructor() {
     super();
@@ -260,12 +255,18 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
     // Set up by this.initExtensions in the constructor.
     SDK.TargetManager.TargetManager.instance().removeEventListener(
         SDK.TargetManager.Events.INSPECTED_URL_CHANGED, this.inspectedURLChanged, this);
+    SDK.NetworkManager.MultitargetNetworkManager.instance().removeEventListener(
+        SDK.NetworkManager.MultitargetNetworkManager.Events.USER_AGENT_CHANGED, this.#onUserAgentChanged, this);
 
     Host.InspectorFrontendHost.InspectorFrontendHostInstance.events.removeEventListener(
         Host.InspectorFrontendHostAPI.Events.SetInspectedTabId, this.setInspectedTabId, this);
 
     window.removeEventListener('message', this.onWindowMessage, false);
   }
+
+  #onUserAgentChanged = (): void => {
+    this.userAgentOverrideOwner = null;
+  };
 
   #onThemeChange = (): void => {
     const themeName = ThemeSupport.ThemeSupport.instance().themeName();
@@ -444,11 +445,10 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
       return this.status.E_BADARG(
           'command', `expected ${Extensions.ExtensionAPI.PrivateAPI.Commands.RegisterRecorderExtensionPlugin}`);
     }
-    const extensionOrigin = this.getExtensionOrigin(_shared_port);
-    const extension = this.registeredExtensions.get(extensionOrigin);
-    if (!extension || extension.hostsPolicy.runtimeBlockedHosts.length > 0) {
+    if (!this.checkBlockedHosts(_shared_port)) {
       return this.status.E_FAILED('Permission denied');
     }
+    const extensionOrigin = this.getExtensionOrigin(_shared_port);
     const {pluginName, mediaType, port, capabilities} = message;
     const recorderPluginManager = Extensions.RecorderPluginManager.RecorderPluginManager.instance();
     recorderPluginManager.addPlugin(new Extensions.RecorderExtensionEndpoint.RecorderExtensionEndpoint(
@@ -540,11 +540,10 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
       return this.status.E_EXISTS(id);
     }
 
-    const extensionOrigin = this.getExtensionOrigin(port);
-    const extension = this.registeredExtensions.get(extensionOrigin);
-    if (!extension || extension.hostsPolicy.runtimeBlockedHosts.length > 0) {
+    if (!this.checkBlockedHosts(port)) {
       return this.status.E_FAILED('Permission denied');
     }
+    const extensionOrigin = this.getExtensionOrigin(port);
     const pagePath = ExtensionServer.expandResourcePath(extensionOrigin, message.pagePath);
     if (pagePath === undefined) {
       return this.status.E_BADARG('pagePath', 'Resources paths cannot point to non-extension resources');
@@ -573,6 +572,7 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
     }
     this.requests = new Map();
     this.clearExtensionHeaders(event.data.inspectedURL());
+    this.clearExtensionUserAgentOverride(event.data.inspectedURL());
     this.enableExtensions();
     const url = event.data.inspectedURL();
     this.postNotification(Extensions.ExtensionAPI.PrivateAPI.Events.InspectedURLChanged, [url]);
@@ -652,20 +652,16 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
       return this.status.E_BADARG(
           'command', `expected ${Extensions.ExtensionAPI.PrivateAPI.Commands.AddRequestHeaders}`);
     }
-    // Use the authenticated port origin instead of the caller-supplied extensionId to
-    // prevent one extension from manipulating another extension's header set.
-    const id = this.getExtensionOrigin(port);
-    const extension = this.registeredExtensions.get(id);
-    if (!extension) {
-      return this.status.E_FAILED('Permission denied');
-    }
     // Refuse the request if the extension has any runtime_blocked_hosts policy entries.
     // MultitargetNetworkManager fans out setExtraHTTPHeaders to every attached network
     // agent (including OOPIF/subframe targets), so there is no safe per-target URL check
     // here. Blocking the call when blocked hosts exist is the minimal safe mitigation.
-    if (extension.hostsPolicy.runtimeBlockedHosts.length > 0) {
+    if (!this.checkBlockedHosts(port)) {
       return this.status.E_FAILED('Permission denied');
     }
+    // Use the authenticated port origin instead of the caller-supplied extensionId to
+    // prevent one extension from manipulating another extension's header set.
+    const id = this.getExtensionOrigin(port);
     let extensionHeaders = this.extraHeaders.get(id);
     if (!extensionHeaders) {
       extensionHeaders = new Map();
@@ -684,6 +680,20 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
       throw new Error('Received a message from an unregistered extension');
     }
     return origin;
+  }
+
+  static extensionIdFromOrigin(extensionOrigin: Platform.DevToolsPath.UrlString): string {
+    const url = Common.ParsedURL.ParsedURL.fromString(extensionOrigin);
+    if (url?.scheme === 'chrome-extension' && url.host) {
+      return url.host;
+    }
+    // Fallback for tests and extensions with malformed or sandboxed origins
+    const sanitized = Platform.StringUtilities.sanitizeIdentifier(extensionOrigin);
+    return sanitized || 'unknown';
+  }
+
+  private getExtensionId(port: MessagePort): string {
+    return ExtensionServer.extensionIdFromOrigin(this.getExtensionOrigin(port));
   }
 
   private onCreatePanel(message: Extensions.ExtensionAPI.PrivateAPI.ExtensionServerRequestMessage, port: MessagePort):
@@ -769,13 +779,15 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
     return this.status.OK();
   }
 
-  private onCreateSidebarPane(message: Extensions.ExtensionAPI.PrivateAPI.ExtensionServerRequestMessage): Record {
+  private onCreateSidebarPane(message: Extensions.ExtensionAPI.PrivateAPI.ExtensionServerRequestMessage,
+                              port: MessagePort): Record {
     if (message.command !== Extensions.ExtensionAPI.PrivateAPI.Commands.CreateSidebarPane) {
       return this.status.E_BADARG(
           'command', `expected ${Extensions.ExtensionAPI.PrivateAPI.Commands.CreateSidebarPane}`);
     }
     const id = message.id;
-    const sidebar = new ExtensionSidebarPane(this, message.panel, i18n.i18n.lockedString(message.title), id);
+    const sidebar = new ExtensionSidebarPane(this, message.panel, i18n.i18n.lockedString(message.title), id,
+                                             this.getExtensionId(port));
     this.#sidebarPanes.push(sidebar);
     this.clientObjects.set(id, sidebar);
     this.dispatchEventToListeners(Events.SidebarPaneAdded, sidebar);
@@ -878,13 +890,14 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
     }
     let validScheme = message.urlScheme;
     if (validScheme) {
+      let urlToParse: string;
       try {
-        const urlToParse = validScheme.replace(/:?(\/\/)?$/, '') + '://test';
+        urlToParse = validScheme.replace(/:?(\/\/)?$/, '') + '://test';
         validScheme = new URL(urlToParse).protocol;
       } catch {
         return this.status.E_BADARG('urlScheme', 'Invalid scheme');
       }
-      if (kForbiddenSchemes.includes(validScheme) || validScheme === 'file:') {
+      if (Common.ParsedURL.isPrivilegedScheme(urlToParse)) {
         return this.status.E_BADARG('urlScheme', 'Scheme is forbidden');
       }
     }
@@ -1051,6 +1064,17 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
     return this.extensionAllowedOnURL(target.inspectedURL(), port);
   }
 
+  /**
+   * Checks whether the extension associated with the port is registered and has
+   * no enterprise runtime_blocked_hosts restrictions. Returns true if permitted,
+   * false if blocked or if the extension is not registered.
+   */
+  private checkBlockedHosts(port: MessagePort): boolean {
+    const origin = extensionOrigins.get(port);
+    const extension = origin && this.registeredExtensions.get(origin);
+    return Boolean(extension && extension.hostsPolicy.runtimeBlockedHosts.length === 0);
+  }
+
   private onReload(message: Extensions.ExtensionAPI.PrivateAPI.ExtensionServerRequestMessage, port: MessagePort):
       Record {
     if (message.command !== Extensions.ExtensionAPI.PrivateAPI.Commands.Reload) {
@@ -1070,11 +1094,25 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
     if (!this.extensionAllowedOnTarget(target, port)) {
       return this.status.E_FAILED('Permission denied');
     }
-    // Apply the UA override only after confirming the extension is allowed on this target,
-    // so that extensions blocked by runtime_blocked_hosts cannot override the UA for the
-    // primary page (and, via singleton persistence, for future targets that attach later).
-    SDK.NetworkManager.MultitargetNetworkManager.instance().setUserAgentOverride(
-        typeof options.userAgent === 'string' ? options.userAgent : '', null);
+    const userAgent = typeof options.userAgent === 'string' ? options.userAgent : '';
+    const extensionOrigin = this.getExtensionOrigin(port);
+    if (userAgent) {
+      // Mirror onAddRequestHeaders: the UA override is stored in the process-wide
+      // MultitargetNetworkManager singleton, fans out to every attached network
+      // agent (including OOPIF/subframe targets) and is re-sent to every future
+      // target, so no per-target URL check can make it safe for extensions
+      // restricted by runtime_blocked_hosts. Refuse outright in that case.
+      if (!this.checkBlockedHosts(port)) {
+        return this.status.E_FAILED('Permission denied');
+      }
+      SDK.NetworkManager.MultitargetNetworkManager.instance().setUserAgentOverride(userAgent, null);
+      // Set the owner after setUserAgentOverride, which synchronously dispatches
+      // USER_AGENT_CHANGED and resets userAgentOverrideOwner via #onUserAgentChanged.
+      this.userAgentOverrideOwner = extensionOrigin;
+    } else if (this.userAgentOverrideOwner === extensionOrigin) {
+      this.userAgentOverrideOwner = null;
+      SDK.NetworkManager.MultitargetNetworkManager.instance().setUserAgentOverride('', null);
+    }
     resourceTreeModel?.reloadPage(Boolean(options.ignoreCache), injectedScript);
     return this.status.OK();
   }
@@ -1349,15 +1387,76 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
       return this.status.E_BADARG(
           'command', `expected ${Extensions.ExtensionAPI.PrivateAPI.Commands.ForwardKeyboardEvent}`);
     }
-    message.entries.forEach(handleEventEntry);
+    if (!Array.isArray(message.entries)) {
+      return this.status.E_BADARG('entries', 'expected array');
+    }
 
-    function handleEventEntry(entry: KeyboardEventInit&{eventType: string}): void {
-      // Fool around closure compiler -- it has its own notion of both KeyboardEvent constructor
-      // and initKeyboardEvent methods and overriding these in externs.js does not have effect.
+    const globalShortcutKeys = new Set(UI.ShortcutRegistry.ShortcutRegistry.instance().globalShortcutKeys());
+    const validEvents: Array<{event: KeyboardEvent, keyCode: number}> = [];
+
+    for (const entry of message.entries) {
+      if (!entry || typeof entry !== 'object') {
+        return this.status.E_BADARG('entries', 'expected object');
+      }
+      if (entry.eventType !== 'keydown') {
+        return this.status.E_BADARG('eventType', 'expected "keydown"');
+      }
+      if (typeof entry.key !== 'string') {
+        return this.status.E_BADARGTYPE('key', typeof entry.key, 'string');
+      }
+      if (typeof entry.code !== 'string') {
+        return this.status.E_BADARGTYPE('code', typeof entry.code, 'string');
+      }
+      if (typeof entry.keyCode !== 'number' || !Number.isFinite(entry.keyCode)) {
+        return this.status.E_BADARGTYPE('keyCode', typeof entry.keyCode, 'number');
+      }
+      if (typeof entry.location !== 'number' || !Number.isFinite(entry.location)) {
+        return this.status.E_BADARGTYPE('location', typeof entry.location, 'number');
+      }
+      if (typeof entry.ctrlKey !== 'boolean') {
+        return this.status.E_BADARGTYPE('ctrlKey', typeof entry.ctrlKey, 'boolean');
+      }
+      if (typeof entry.altKey !== 'boolean') {
+        return this.status.E_BADARGTYPE('altKey', typeof entry.altKey, 'boolean');
+      }
+      if (typeof entry.shiftKey !== 'boolean') {
+        return this.status.E_BADARGTYPE('shiftKey', typeof entry.shiftKey, 'boolean');
+      }
+      if (typeof entry.metaKey !== 'boolean') {
+        return this.status.E_BADARGTYPE('metaKey', typeof entry.metaKey, 'boolean');
+      }
+
+      let keyCode = entry.keyCode;
+      if (!keyCode && entry.key === Platform.KeyboardUtilities.ESCAPE_KEY) {
+        keyCode = 27;
+      }
+      if (!Number.isInteger(keyCode) || keyCode < 0 || keyCode > 255) {
+        return this.status.E_BADARG('keyCode', 'invalid keyCode');
+      }
+
+      let modifiers = 0;
+      if (entry.shiftKey) {
+        modifiers |= UI.KeyboardShortcut.Modifiers.Shift.value;
+      }
+      if (entry.ctrlKey) {
+        modifiers |= UI.KeyboardShortcut.Modifiers.Ctrl.value;
+      }
+      if (entry.altKey) {
+        modifiers |= UI.KeyboardShortcut.Modifiers.Alt.value;
+      }
+      if (entry.metaKey) {
+        modifiers |= UI.KeyboardShortcut.Modifiers.Meta.value;
+      }
+
+      const keyCombination = (keyCode & 255) | (modifiers << 8);
+      if (!globalShortcutKeys.has(keyCombination)) {
+        return this.status.E_BADARG('entries', 'unexpected shortcut key');
+      }
+
       const event = new window.KeyboardEvent(entry.eventType, {
         key: entry.key,
         code: entry.code,
-        keyCode: entry.keyCode,
+        keyCode,
         location: entry.location,
         ctrlKey: entry.ctrlKey,
         altKey: entry.altKey,
@@ -1365,22 +1464,21 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
         metaKey: entry.metaKey,
       });
 
+      validEvents.push({event, keyCode});
+    }
+
+    for (const {event, keyCode} of validEvents) {
       // @ts-expect-error
-      event.__keyCode = keyCodeForEntry(entry);
+      event.__keyCode = keyCode;
       document.dispatchEvent(event);
     }
 
-    function keyCodeForEntry(entry: KeyboardEventInit): unknown {
-      let keyCode = entry.keyCode;
-      if (!keyCode) {
-        // This is required only for synthetic events (e.g. dispatched in tests).
-        if (entry.key === Platform.KeyboardUtilities.ESCAPE_KEY) {
-          keyCode = 27;
-        }
-      }
-      return keyCode || 0;
-    }
     return undefined;
+  }
+
+  onForwardKeyboardEventForTest(message: Extensions.ExtensionAPI.PrivateAPI.ExtensionServerRequestMessage): Record
+      |undefined {
+    return this.onForwardKeyboardEvent(message);
   }
 
   private dispatchCallback(requestId: unknown, port: MessagePort, result: unknown): void {
@@ -1414,6 +1512,8 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
 
     SDK.TargetManager.TargetManager.instance().addEventListener(
         SDK.TargetManager.Events.INSPECTED_URL_CHANGED, this.inspectedURLChanged, this);
+    SDK.NetworkManager.MultitargetNetworkManager.instance().addEventListener(
+        SDK.NetworkManager.MultitargetNetworkManager.Events.USER_AGENT_CHANGED, this.#onUserAgentChanged, this);
   }
 
   private notifyResourceAdded(event: Common.EventTarget.EventTargetEvent<Workspace.UISourceCode.UISourceCode>): void {
@@ -1735,16 +1835,15 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
     }
 
     void context
-        .evaluate(
-            {
-              expression,
-              objectGroup: 'extension',
-              includeCommandLineAPI: exposeCommandLineAPI,
-              silent: true,
-              returnByValue,
-              generatePreview: false,
-            },
-            /* userGesture */ false, /* awaitPromise */ false)
+        .evaluate({
+          expression,
+          objectGroup: 'extension',
+          includeCommandLineAPI: exposeCommandLineAPI,
+          silent: true,
+          returnByValue,
+          generatePreview: false,
+        },
+                  /* userGesture */ false, /* awaitPromise */ false)
         .then(onEvaluate);
 
     function onEvaluate(result: SDK.RuntimeModel.EvaluationResult): void {
@@ -1767,7 +1866,10 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
       return false;
     }
 
-    if (kForbiddenSchemes.includes(parsedURL.protocol)) {
+    // Extensions are allowed to inspect `chrome-extension:` (when permitted by policy/flag)
+    // and `file:` pages, but must be blocked from inspecting other privileged schemes.
+    if (!Common.ParsedURL.schemeIs(parsedURL, 'chrome-extension:') && !Common.ParsedURL.schemeIs(parsedURL, 'file:') &&
+        Common.ParsedURL.isPrivilegedScheme(parsedURL)) {
       return false;
     }
 
@@ -1806,6 +1908,7 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
   private disableExtensions(): void {
     this.extensionsEnabled = false;
     this.clearExtensionHeaders();
+    this.clearExtensionUserAgentOverride();
   }
 
   private enableExtensions(): void {
@@ -1837,6 +1940,24 @@ export class ExtensionServer extends Common.ObjectWrapper.ObjectWrapper<EventTyp
     }
     if (cleared) {
       this.syncExtraHeaders();
+    }
+  }
+
+  /**
+   * Reset the extension-set user agent override when the extension that
+   * installed it is no longer allowed on the inspected URL (or
+   * unconditionally, when no URL is given). The override lives in the
+   * MultitargetNetworkManager singleton and would otherwise fan out to every
+   * future target even after the owning extension's authority ended.
+   */
+  private clearExtensionUserAgentOverride(inspectedURL?: Platform.DevToolsPath.UrlString): void {
+    if (!this.userAgentOverrideOwner) {
+      return;
+    }
+    const extension = this.registeredExtensions.get(this.userAgentOverrideOwner);
+    if (!this.extensionsEnabled || !inspectedURL || !extension || !extension.isAllowedOnTarget(inspectedURL)) {
+      this.userAgentOverrideOwner = null;
+      SDK.NetworkManager.MultitargetNetworkManager.instance().setUserAgentOverride('', null);
     }
   }
 

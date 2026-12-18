@@ -179,7 +179,10 @@ export class ImageView extends UI.View.SimpleView {
     this.cachedContent = content;
     const imageSrc = content.asImagePreviewUrl();
     if (imageSrc === null) {
-      this.imageUnavailableElement.classList.remove('hidden');
+      // Do not offer an external link for privileged URLs (e.g. from an imported HAR).
+      if (!Common.ParsedURL.isPrivilegedScheme(this.url)) {
+        this.imageUnavailableElement.classList.remove('hidden');
+      }
       return;
     }
     this.imageUnavailableElement.classList.add('hidden');
@@ -212,9 +215,11 @@ export class ImageView extends UI.View.SimpleView {
           });
     }
 
-    contextMenu.clipboardSection().appendItem(i18nString(UIStrings.openImageInNewTab), this.openInNewTab.bind(this), {
-      jslogContext: 'image-view.open-in-new-tab',
-    });
+    if (!Common.ParsedURL.isPrivilegedScheme(this.url)) {
+      contextMenu.clipboardSection().appendItem(i18nString(UIStrings.openImageInNewTab), this.openInNewTab.bind(this), {
+        jslogContext: 'image-view.open-in-new-tab',
+      });
+    }
     contextMenu.clipboardSection().appendItem(i18nString(UIStrings.saveImageAs), this.saveImage.bind(this), {
       jslogContext: 'image-view.save-image',
     });
@@ -265,6 +270,9 @@ export class ImageView extends UI.View.SimpleView {
   }
 
   private openInNewTab(): void {
+    if (Common.ParsedURL.isPrivilegedScheme(this.url)) {
+      return;
+    }
     Host.InspectorFrontendHost.InspectorFrontendHostInstance.openInNewTab(this.url);
   }
 

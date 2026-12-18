@@ -3,9 +3,14 @@
 // found in the LICENSE file.
 
 import {assert} from 'chai';
+import sinon from 'sinon';
 
+import * as Host from '../../../core/host/host.js';
+import * as Platform from '../../../core/platform/platform.js';
 import {renderElementIntoDOM} from '../../../testing/DOMHelpers.js';
 import {Link} from '../kit.js';
+
+const {urlString} = Platform.DevToolsPath;
 
 describe('devtools-link', () => {
   describe('title', () => {
@@ -60,6 +65,29 @@ describe('devtools-link', () => {
       const link = new Link();
       link.setAttribute('allow-privileged', '');
       assert.isTrue(link.allowPrivileged);
+    });
+
+    it('does not open a privileged href on click without allow-privileged', () => {
+      const stub = sinon.stub(Host.InspectorFrontendHost.InspectorFrontendHostInstance, 'openInNewTab');
+      const link = new Link();
+      link.setAttribute('href', 'devtools://devtools/bundled/devtools_app.html');
+      renderElementIntoDOM(link);
+
+      link.click();
+
+      sinon.assert.notCalled(stub);
+    });
+
+    it('opens a privileged href on click with allow-privileged', () => {
+      const stub = sinon.stub(Host.InspectorFrontendHost.InspectorFrontendHostInstance, 'openInNewTab');
+      const link = new Link();
+      link.setAttribute('href', 'devtools://devtools/bundled/devtools_app.html');
+      link.setAttribute('allow-privileged', '');
+      renderElementIntoDOM(link);
+
+      link.click();
+
+      sinon.assert.calledOnceWithExactly(stub, urlString`devtools://devtools/bundled/devtools_app.html`);
     });
   });
 
